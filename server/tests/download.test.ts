@@ -6,8 +6,11 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import * as snapchatAdapter from '../src/adapters/snapchat.adapter.js';
 import * as ytdlpAdapter from '../src/adapters/ytdlp.adapter.js';
 import { createApp, parseAllowedOrigins } from '../src/app.js';
-import { normalizeMediaMetadata } from '../src/services/media-info.service.js';
-import { AppError } from '../src/types/downloader.js';
+import {
+  getInflightInfoRequestCount,
+  normalizeMediaMetadata,
+} from '../src/services/media-info.service.js';
+import { AppError, type RawYtDlpInfo } from '../src/types/downloader.js';
 import { buildContentDisposition, sanitizeFilename } from '../src/utils/filename.js';
 import {
   isDisallowedHost,
@@ -1739,6 +1742,137 @@ describe('Express API Endpoints', () => {
 
     ytdlpAdapter.terminateChildProcess(fakeProcess);
     expect(killMock).toHaveBeenCalledWith('SIGTERM');
+  });
+
+  it('deduplicates concurrent in-flight POST /api/info requests and cleans up the map on completion', async () => {
+    const targetUrl = 'https://www.tiktok.com/@creator/video/7999888777666555444';
+    let resolveExtractor!: (info: RawYtDlpInfo) => void;
+
+    const extractSpy = vi
+      .spyOn(ytdlpAdapter, 'extractMediaInfo')
+      .mockImplementationOnce(
+        () =>
+          new Promise<RawYtDlpInfo>((resolve) => {
+            resolveExtractor = resolve;
+          })
+      )
+      .mockResolvedValueOnce({
+        id: '7999888777666555444',
+        title: 'Fresh Subsequent Extraction',
+        duration: 18,
+        uploader: 'creator',
+        extractor_key: 'TikTok',
+        formats: [{ format_id: 'play', ext: 'mp4', vcodec: 'h264', acodec: 'aac', height: 1080 }],
+      });
+
+    vi.spyOn(dns, 'lookup').mockResolvedValue([{ address: '23.212.251.16', family: 4 }] as never);
+
+    expect(getInflightInfoRequestCount()).toBe(0);
+
+    // Fire two concurrent POST /api/info requests for the same URL (simulating browser refresh mid-fetch)
+    const reqA = request(app)
+      .post('/api/info')
+      .send({ url: targetUrl })
+      .then((r) => r);
+    const reqB = request(app)
+      .post('/api/info')
+      .send({ url: `  ${targetUrl}  ` })
+      .then((r) => r);
+
+    await vi.waitFor(() => {
+      expect(getInflightInfoRequestCount()).toBe(1);
+      expect(extractSpy).toHaveBeenCalledTimes(1);
+    });
+
+    resolveExtractor({
+      id: '7999888777666555444',
+      title: 'Shared In-Flight Extraction',
+      duration: 18,
+      uploader: 'creator',
+      extractor_key: 'TikTok',
+      formats: [{ format_id: 'play', ext: 'mp4', vcodec: 'h264', acodec: 'aac', height: 1080 }],
+    });
+
+    const [resA, resB] = await Promise.all([reqA, reqB]);
+
+    expect(resA.status).toBe(200);
+    expect(resB.status).toBe(200);
+    expect(resA.body.data.title).toBe('Shared In-Flight Extraction');
+    expect(resB.body.data.title).toBe('Shared In-Flight Extraction');
+    expect(extractSpy).toHaveBeenCalledTimes(1);
+
+    // Completed promises must not be retained in the in-flight map
+    expect(getInflightInfoRequestCount()).toBe(0);
+
+    const resC = await request(app).post('/api/info').send({ url: targetUrl });
+    expect(resC.status).toBe(200);
+    expect(resC.body.data.title).toBe('Fresh Subsequent Extraction');
+    expect(extractSpy).toHaveBeenCalledTimes(2);
+    expect(getInflightInfoRequestCount()).toBe(0);
+  });
+
+  it('cleans up the in-flight POST /api/info promise map on rejection and does not retain failed promises', async () => {
+    const targetUrl = 'https://www.instagram.com/reel/CtransientFail123/';
+    let rejectExtractor!: (err: Error) => void;
+
+    const extractSpy = vi
+      .spyOn(ytdlpAdapter, 'extractMediaInfo')
+      .mockImplementationOnce(
+        () =>
+          new Promise<RawYtDlpInfo>((_resolve, reject) => {
+            rejectExtractor = reject;
+          })
+      )
+      .mockResolvedValueOnce({
+        id: 'CtransientFail123',
+        title: 'Recovered Instagram Reel',
+        duration: 12,
+        uploader: 'insta_creator',
+        extractor_key: 'Instagram',
+        formats: [{ format_id: '1', ext: 'mp4', vcodec: 'h264', acodec: 'aac', height: 720 }],
+      });
+
+    vi.spyOn(dns, 'lookup').mockResolvedValue([{ address: '157.240.241.174', family: 4 }] as never);
+
+    const reqA = request(app)
+      .post('/api/info')
+      .send({ url: targetUrl })
+      .then((r) => r);
+    const reqB = request(app)
+      .post('/api/info')
+      .send({ url: targetUrl })
+      .then((r) => r);
+
+    await vi.waitFor(() => {
+      expect(getInflightInfoRequestCount()).toBe(1);
+      expect(extractSpy).toHaveBeenCalledTimes(1);
+    });
+
+    rejectExtractor(
+      new AppError(
+        'The source platform is temporarily rate-limiting requests.',
+        429,
+        'UPSTREAM_RATE_LIMIT'
+      )
+    );
+
+    const [resA, resB] = await Promise.all([reqA, reqB]);
+
+    expect(resA.status).toBe(429);
+    expect(resB.status).toBe(429);
+    expect(resA.body.error.code).toBe('UPSTREAM_RATE_LIMIT');
+    expect(resB.body.error.code).toBe('UPSTREAM_RATE_LIMIT');
+    expect(extractSpy).toHaveBeenCalledTimes(1);
+
+    // Rejected promises must not remain in the map
+    expect(getInflightInfoRequestCount()).toBe(0);
+
+    // Subsequent retry executes a fresh extraction and succeeds
+    const recoveryRes = await request(app).post('/api/info').send({ url: targetUrl });
+    expect(recoveryRes.status).toBe(200);
+    expect(recoveryRes.body.data.title).toBe('Recovered Instagram Reel');
+    expect(extractSpy).toHaveBeenCalledTimes(2);
+    expect(getInflightInfoRequestCount()).toBe(0);
   });
 });
 

@@ -1,12 +1,16 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, Film, Loader2, Play } from 'lucide-react';
 import { buildPreviewStreamUrl } from '../services/api';
-import type { DownloadOption, VideoMetadata } from '../types/downloader';
+import type { DownloadOption, DownloadOptionId, VideoMetadata } from '../types/downloader';
 import { DownloadButton } from './DownloadButton';
 import { PLATFORM_LABELS } from './PlatformBadge';
 
 interface VideoPreviewProps {
   video: VideoMetadata;
+  selectedOptionId?: DownloadOptionId;
+  onSelectOption?: (optionId: DownloadOptionId) => void;
+  onDownloadClick?: () => void;
+  skipInitialScroll?: boolean;
 }
 
 function formatDuration(seconds: number | null): string | null {
@@ -42,14 +46,20 @@ const FALLBACK_OPTION: DownloadOption = {
   hasAudio: true,
 };
 
-export const VideoPreview: React.FC<VideoPreviewProps> = ({ video }) => {
+export const VideoPreview: React.FC<VideoPreviewProps> = ({
+  video,
+  selectedOptionId: controlledOptionId,
+  onSelectOption,
+  onDownloadClick,
+  skipInitialScroll = false,
+}) => {
   const [thumbnailError, setThumbnailError] = useState(false);
   const [isPlaying, setIsPlaying] = useState(false);
   const [isBuffering, setIsBuffering] = useState(false);
   const [sourceIndex, setSourceIndex] = useState(0);
   const [playbackFailed, setPlaybackFailed] = useState(false);
-  const [selectedOptionId, setSelectedOptionId] = useState<string>(
-    video.options[0]?.id ?? 'best'
+  const [internalOptionId, setInternalOptionId] = useState<DownloadOptionId>(
+    controlledOptionId ?? video.options[0]?.id ?? 'best'
   );
 
   // Try the direct CDN stream first (fast, seekable). If the browser can't load it
@@ -62,18 +72,30 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({ video }) => {
   }, [video.previewUrl, video.url, video.title]);
 
   const sectionRef = useRef<HTMLElement>(null);
+  const isInitialMountRef = useRef(true);
+  const prevVideoRef = useRef(video);
 
   useEffect(() => {
+    if (isInitialMountRef.current) {
+      isInitialMountRef.current = false;
+      if (skipInitialScroll) {
+        return;
+      }
+    }
     sectionRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
-  }, [video]);
+  }, [video, skipInitialScroll]);
 
   useEffect(() => {
+    if (prevVideoRef.current === video) {
+      return;
+    }
+    prevVideoRef.current = video;
     setThumbnailError(false);
     setIsPlaying(false);
     setIsBuffering(false);
     setSourceIndex(0);
     setPlaybackFailed(false);
-    setSelectedOptionId(video.options[0]?.id ?? 'best');
+    setInternalOptionId(video.options[0]?.id ?? 'best');
   }, [video]);
 
   const currentSource = previewSources[sourceIndex];
@@ -95,8 +117,9 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({ video }) => {
     setIsBuffering(true);
   };
 
+  const activeOptionId = controlledOptionId ?? internalOptionId;
   const selectedOption: DownloadOption =
-    video.options.find((opt) => opt.id === selectedOptionId) ??
+    video.options.find((opt) => opt.id === activeOptionId) ??
     video.options[0] ??
     FALLBACK_OPTION;
 
@@ -262,7 +285,10 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({ video }) => {
                     name="download-format"
                     value={option.id}
                     checked={checked}
-                    onChange={() => setSelectedOptionId(option.id)}
+                    onChange={() => {
+                      setInternalOptionId(option.id);
+                      onSelectOption?.(option.id);
+                    }}
                     className="h-4 w-4 accent-[rgb(var(--accent))]"
                   />
                   <span className="min-w-0 flex-1">
@@ -279,7 +305,12 @@ export const VideoPreview: React.FC<VideoPreviewProps> = ({ video }) => {
         </fieldset>
 
         <div className="mt-5">
-          <DownloadButton url={video.url} title={video.title} selectedOption={selectedOption} />
+          <DownloadButton
+            url={video.url}
+            title={video.title}
+            selectedOption={selectedOption}
+            onDownloadClick={onDownloadClick}
+          />
         </div>
       </div>
     </section>

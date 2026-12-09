@@ -10,8 +10,15 @@ import {
 } from '../types/downloader.js';
 import {
   isDisallowedHost,
+  validateAndClassifyUrl,
   verifyNetworkSafetyAndRedirects,
 } from '../validators/download.validator.js';
+
+const inflightInfoRequests = new Map<string, Promise<VideoMetadata>>();
+
+export function getInflightInfoRequestCount(): number {
+  return inflightInfoRequests.size;
+}
 
 function sanitizeHttpsThumbnail(rawInfo: RawYtDlpInfo): string | null {
   const candidates: Array<string | undefined> = [rawInfo.thumbnail];
@@ -354,29 +361,45 @@ export function normalizeMediaMetadata(
 }
 
 export async function getMediaInfoForUrl(rawUrl: string): Promise<VideoMetadata> {
-  const validated = await verifyNetworkSafetyAndRedirects(rawUrl);
-  const rawInfo =
-    validated.platform === 'snapchat'
-      ? await extractSnapchatMediaInfo(validated.url)
-      : await extractMediaInfo(validated.url);
+  const { url: dedupeKey } = validateAndClassifyUrl(rawUrl);
 
-  if (rawInfo.webpage_url) {
-    try {
-      const resolvedParsed = new URL(rawInfo.webpage_url);
-      if (
-        resolvedParsed.protocol !== 'https:' ||
-        isDisallowedHost(resolvedParsed.hostname)
-      ) {
-        throw new AppError(
-          'Resolved media destination points to an unsafe or disallowed host.',
-          400,
-          'UNSAFE_RESOLVED_URL'
-        );
-      }
-    } catch (err) {
-      if (err instanceof AppError) throw err;
-    }
+  const existing = inflightInfoRequests.get(dedupeKey);
+  if (existing) {
+    return existing;
   }
 
-  return normalizeMediaMetadata(rawInfo, validated.url, validated.platform);
+  const trackedTask: Promise<VideoMetadata> = (async () => {
+    const validated = await verifyNetworkSafetyAndRedirects(dedupeKey);
+    const rawInfo =
+      validated.platform === 'snapchat'
+        ? await extractSnapchatMediaInfo(validated.url)
+        : await extractMediaInfo(validated.url);
+
+    if (rawInfo.webpage_url) {
+      try {
+        const resolvedParsed = new URL(rawInfo.webpage_url);
+        if (
+          resolvedParsed.protocol !== 'https:' ||
+          isDisallowedHost(resolvedParsed.hostname)
+        ) {
+          throw new AppError(
+            'Resolved media destination points to an unsafe or disallowed host.',
+            400,
+            'UNSAFE_RESOLVED_URL'
+          );
+        }
+      } catch (err) {
+        if (err instanceof AppError) throw err;
+      }
+    }
+
+    return normalizeMediaMetadata(rawInfo, validated.url, validated.platform);
+  })().finally(() => {
+    if (inflightInfoRequests.get(dedupeKey) === trackedTask) {
+      inflightInfoRequests.delete(dedupeKey);
+    }
+  });
+
+  inflightInfoRequests.set(dedupeKey, trackedTask);
+  return trackedTask;
 }

@@ -4,6 +4,12 @@ import userEvent from '@testing-library/user-event';
 import React from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createQueryClient } from '../lib/queryClient';
+import {
+  DOWNLOAD_SESSION_STORAGE_KEY,
+  FETCHING_SESSION_TTL_MS,
+  MAX_AUTO_FETCH_RESUMES,
+  READY_SESSION_TTL_MS,
+} from '../lib/downloadSessionStorage';
 import { Home } from '../pages/Home';
 import * as api from '../services/api';
 import type { VideoMetadata } from '../types/downloader';
@@ -252,4 +258,332 @@ describe('Personal Universal Video Downloader Frontend', () => {
     expect(src).toContain('inline=1');
     expect(src).toContain(encodeURIComponent(MOCK_VIDEO_METADATA.url));
   });
+
+  describe('Lightweight Frontend Download-State Persistence', () => {
+    it('reconnects to in-flight POST /api/info after a page refresh during fetching without auto-downloading', async () => {
+      const user = userEvent.setup();
+
+      let resolveFirstFetch!: (val: VideoMetadata) => void;
+      let resolveSecondFetch!: (val: VideoMetadata) => void;
+      const fetchSpy = vi
+        .spyOn(api, 'fetchVideoInfo')
+        .mockImplementationOnce(
+          () =>
+            new Promise<VideoMetadata>((resolve) => {
+              resolveFirstFetch = resolve;
+            })
+        )
+        .mockImplementationOnce(
+          () =>
+            new Promise<VideoMetadata>((resolve) => {
+              resolveSecondFetch = resolve;
+            })
+        );
+
+      const firstRender = renderWithQueryClient(<Home />);
+
+      await user.type(screen.getByLabelText(/Media URL/i), MOCK_VIDEO_METADATA.url);
+      await user.click(screen.getByTestId('fetch-button'));
+
+      expect(screen.getByTestId('loading-state')).toBeInTheDocument();
+      const savedDuringFetch = JSON.parse(
+        window.localStorage.getItem(DOWNLOAD_SESSION_STORAGE_KEY) ?? '{}'
+      );
+      expect(savedDuringFetch.phase).toBe('fetching');
+      expect(savedDuringFetch.url).toBe(MOCK_VIDEO_METADATA.url);
+
+      // Simulate browser refresh mid-fetch before first request settles in old tab
+      firstRender.unmount();
+      void resolveFirstFetch;
+
+      renderWithQueryClient(<Home />);
+
+      // URL input is restored, loading state resumes, and POST /api/info is re-triggered automatically
+      expect((screen.getByLabelText(/Media URL/i) as HTMLInputElement).value).toBe(
+        MOCK_VIDEO_METADATA.url
+      );
+      await waitFor(() => {
+        expect(fetchSpy).toHaveBeenCalledTimes(2);
+        expect(screen.getByTestId('loading-state')).toBeInTheDocument();
+      });
+      expect(fetchSpy).toHaveBeenLastCalledWith(MOCK_VIDEO_METADATA.url);
+
+      resolveSecondFetch(MOCK_VIDEO_METADATA);
+
+      await waitFor(() => {
+        expect(screen.getByTestId('video-preview-card')).toBeInTheDocument();
+      });
+
+      expect(screen.getByText('Morning Espresso Routine')).toBeInTheDocument();
+      expect(screen.queryByTestId('download-started-feedback')).not.toBeInTheDocument();
+
+      const savedAfterResolve = JSON.parse(
+        window.localStorage.getItem(DOWNLOAD_SESSION_STORAGE_KEY) ?? '{}'
+      );
+      expect(savedAfterResolve.phase).toBe('ready');
+    });
+
+    it('restores ready preview card and selected format option on refresh without network requests or auto-download', async () => {
+      const user = userEvent.setup();
+      const metadataWithSignedPreview: VideoMetadata = {
+        ...MOCK_VIDEO_METADATA,
+        previewUrl: 'https://cdn.example.com/signed-clip.mp4?token=expiring_secret',
+        options: [
+          ...MOCK_VIDEO_METADATA.options,
+          {
+            id: 'audio',
+            label: 'Audio Only (M4A)',
+            quality: 'Best Audio',
+            ext: 'm4a',
+            hasAudio: true,
+            filesizeApprox: 1_048_576,
+          },
+        ],
+      };
+
+      const fetchSpy = vi
+        .spyOn(api, 'fetchVideoInfo')
+        .mockResolvedValue(metadataWithSignedPreview);
+
+      const firstRender = renderWithQueryClient(<Home />);
+
+      await user.type(screen.getByLabelText(/Media URL/i), MOCK_VIDEO_METADATA.url);
+      await user.click(screen.getByTestId('fetch-button'));
+
+      await waitFor(() => {
+        expect(screen.getByTestId('video-preview-card')).toBeInTheDocument();
+      });
+
+      // Switch selected format to Audio Only (M4A)
+      const audioRadio = screen.getByRole('radio', { name: /Audio Only \(M4A\)/i });
+      await user.click(audioRadio);
+      expect(audioRadio).toBeChecked();
+
+      // Verify signed previewUrl was stripped before persisting to localStorage
+      const rawPersisted = JSON.parse(
+        window.localStorage.getItem(DOWNLOAD_SESSION_STORAGE_KEY) ?? '{}'
+      );
+      expect(rawPersisted.videoInfo.previewUrl).toBeNull();
+      expect(rawPersisted.selectedOptionId).toBe('audio');
+
+      // Simulate page refresh
+      firstRender.unmount();
+      fetchSpy.mockClear();
+
+      renderWithQueryClient(<Home />);
+
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect((screen.getByLabelText(/Media URL/i) as HTMLInputElement).value).toBe(
+        MOCK_VIDEO_METADATA.url
+      );
+      expect(screen.getByTestId('video-preview-card')).toBeInTheDocument();
+      expect(screen.getByRole('radio', { name: /Audio Only \(M4A\)/i })).toBeChecked();
+
+      const downloadBtn = screen.getByTestId('download-button') as HTMLAnchorElement;
+      expect(downloadBtn.getAttribute('href')).toContain('option=audio');
+      expect(downloadBtn).toHaveTextContent(/Download M4A/i);
+      expect(screen.queryByTestId('download-started-feedback')).not.toBeInTheDocument();
+
+      // Playing preview on restored card streams fresh via /api/download?...&inline=1 rather than expired CDN previewUrl
+      await user.click(screen.getByTestId('play-preview-button'));
+      const player = screen.getByTestId('video-preview-player') as HTMLVideoElement;
+      expect(player.getAttribute('src')).toContain('/api/download?');
+      expect(player.getAttribute('src')).toContain('inline=1');
+    });
+
+    it('clears persisted fetching state on extraction failure and caps auto-resumes to prevent infinite retry loops', async () => {
+      // Simulate a page refresh during a fetch whose URL now fails on reconnect
+      window.localStorage.setItem(
+        DOWNLOAD_SESSION_STORAGE_KEY,
+        JSON.stringify({
+          version: 1,
+          phase: 'fetching',
+          url: 'https://www.instagram.com/reel/Cdeleted999/',
+          selectedOptionId: 'best',
+          videoInfo: null,
+          downloadTriggeredAt: null,
+          updatedAt: Date.now(),
+          resumeCount: 0,
+        })
+      );
+
+      const fetchSpy = vi.spyOn(api, 'fetchVideoInfo').mockRejectedValue(
+        new api.ApiClientError('Media could not be found.', 404, 'MEDIA_NOT_FOUND')
+      );
+
+      const firstReload = renderWithQueryClient(<Home />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId('error-message')).toBeInTheDocument();
+      });
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(window.localStorage.getItem(DOWNLOAD_SESSION_STORAGE_KEY)).toBeNull();
+
+      // Refreshing again must NOT re-trigger fetchVideoInfo
+      firstReload.unmount();
+      fetchSpy.mockClear();
+
+      renderWithQueryClient(<Home />);
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect((screen.getByLabelText(/Media URL/i) as HTMLInputElement).value).toBe('');
+
+      // Also verify hard cap if a tab crashes/reloads repeatedly before fetch settles
+      window.localStorage.setItem(
+        DOWNLOAD_SESSION_STORAGE_KEY,
+        JSON.stringify({
+          version: 1,
+          phase: 'fetching',
+          url: MOCK_VIDEO_METADATA.url,
+          selectedOptionId: 'best',
+          videoInfo: null,
+          downloadTriggeredAt: null,
+          updatedAt: Date.now(),
+          resumeCount: MAX_AUTO_FETCH_RESUMES,
+        })
+      );
+
+      cleanupReloadAndAssertClean(fetchSpy);
+    });
+
+    it('expires stale fetching (90s) and ready (30m) sessions and handles invalid or corrupted storage safely', () => {
+      const fetchSpy = vi.spyOn(api, 'fetchVideoInfo');
+
+      // 1. Expired fetching session (> 90s)
+      window.localStorage.setItem(
+        DOWNLOAD_SESSION_STORAGE_KEY,
+        JSON.stringify({
+          version: 1,
+          phase: 'fetching',
+          url: MOCK_VIDEO_METADATA.url,
+          selectedOptionId: 'best',
+          videoInfo: null,
+          downloadTriggeredAt: null,
+          updatedAt: Date.now() - FETCHING_SESSION_TTL_MS - 1000,
+          resumeCount: 0,
+        })
+      );
+      cleanupReloadAndAssertClean(fetchSpy);
+
+      // 2. Expired ready session (> 30m)
+      window.localStorage.setItem(
+        DOWNLOAD_SESSION_STORAGE_KEY,
+        JSON.stringify({
+          version: 1,
+          phase: 'ready',
+          url: MOCK_VIDEO_METADATA.url,
+          selectedOptionId: 'nowatermark',
+          videoInfo: MOCK_VIDEO_METADATA,
+          downloadTriggeredAt: null,
+          updatedAt: Date.now() - READY_SESSION_TTL_MS - 1000,
+          resumeCount: 0,
+        })
+      );
+      cleanupReloadAndAssertClean(fetchSpy);
+
+      // 3. Corrupted JSON & unavailable metadata (phase: 'ready' with null videoInfo)
+      window.localStorage.setItem(DOWNLOAD_SESSION_STORAGE_KEY, '{corrupted-json');
+      cleanupReloadAndAssertClean(fetchSpy);
+
+      window.localStorage.setItem(
+        DOWNLOAD_SESSION_STORAGE_KEY,
+        JSON.stringify({
+          version: 1,
+          phase: 'ready',
+          url: MOCK_VIDEO_METADATA.url,
+          selectedOptionId: 'best',
+          videoInfo: null,
+          downloadTriggeredAt: null,
+          updatedAt: Date.now(),
+          resumeCount: 0,
+        })
+      );
+      cleanupReloadAndAssertClean(fetchSpy);
+
+      // 4. Ready session with unavailable selectedOptionId falls back to first valid option
+      window.localStorage.setItem(
+        DOWNLOAD_SESSION_STORAGE_KEY,
+        JSON.stringify({
+          version: 1,
+          phase: 'ready',
+          url: MOCK_VIDEO_METADATA.url,
+          selectedOptionId: 'hd_4k_nonexistent',
+          videoInfo: MOCK_VIDEO_METADATA,
+          downloadTriggeredAt: null,
+          updatedAt: Date.now(),
+          resumeCount: 0,
+        })
+      );
+      const fallbackView = renderWithQueryClient(<Home />);
+      expect(screen.getByTestId('video-preview-card')).toBeInTheDocument();
+      expect(screen.getByRole('radio', { name: /MP4 \(No Watermark\)/i })).toBeChecked();
+      fallbackView.unmount();
+    });
+
+    it('removes persisted session when Clear is clicked and degrades gracefully when localStorage throws', async () => {
+      const user = userEvent.setup();
+      vi.spyOn(api, 'fetchVideoInfo').mockResolvedValue(MOCK_VIDEO_METADATA);
+
+      const view = renderWithQueryClient(<Home />);
+      await user.type(screen.getByLabelText(/Media URL/i), MOCK_VIDEO_METADATA.url);
+      await user.click(screen.getByTestId('fetch-button'));
+
+      await waitFor(() => {
+        expect(screen.getByTestId('video-preview-card')).toBeInTheDocument();
+      });
+      expect(window.localStorage.getItem(DOWNLOAD_SESSION_STORAGE_KEY)).not.toBeNull();
+
+      await user.click(screen.getByTestId('clear-button'));
+      expect(window.localStorage.getItem(DOWNLOAD_SESSION_STORAGE_KEY)).toBeNull();
+      expect(screen.queryByTestId('video-preview-card')).not.toBeInTheDocument();
+      view.unmount();
+
+      // Simulate restricted browser context where localStorage throws SecurityError on session storage operations
+      const getItemSpy = vi
+        .spyOn(Storage.prototype, 'getItem')
+        .mockImplementation((key: string) => {
+          if (key === DOWNLOAD_SESSION_STORAGE_KEY) {
+            throw new DOMException('Blocked', 'SecurityError');
+          }
+          return null;
+        });
+      const setItemSpy = vi
+        .spyOn(Storage.prototype, 'setItem')
+        .mockImplementation((key: string) => {
+          if (key === DOWNLOAD_SESSION_STORAGE_KEY) {
+            throw new DOMException('Blocked', 'QuotaExceededError');
+          }
+        });
+      const removeItemSpy = vi
+        .spyOn(Storage.prototype, 'removeItem')
+        .mockImplementation((key: string) => {
+          if (key === DOWNLOAD_SESSION_STORAGE_KEY) {
+            throw new DOMException('Blocked', 'SecurityError');
+          }
+        });
+
+      renderWithQueryClient(<Home />);
+      await user.type(screen.getByLabelText(/Media URL/i), MOCK_VIDEO_METADATA.url);
+      await user.click(screen.getByTestId('fetch-button'));
+
+      await waitFor(() => {
+        expect(screen.getByTestId('video-preview-card')).toBeInTheDocument();
+      });
+
+      await user.click(screen.getByTestId('clear-button'));
+      expect(screen.queryByTestId('video-preview-card')).not.toBeInTheDocument();
+
+      getItemSpy.mockRestore();
+      setItemSpy.mockRestore();
+      removeItemSpy.mockRestore();
+    });
+  });
 });
+
+function cleanupReloadAndAssertClean(fetchSpy: unknown) {
+  const rendered = renderWithQueryClient(<Home />);
+  expect(fetchSpy).not.toHaveBeenCalled();
+  expect((screen.getByLabelText(/Media URL/i) as HTMLInputElement).value).toBe('');
+  expect(screen.queryByTestId('video-preview-card')).not.toBeInTheDocument();
+  expect(window.localStorage.getItem(DOWNLOAD_SESSION_STORAGE_KEY)).toBeNull();
+  rendered.unmount();
+}

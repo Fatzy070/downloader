@@ -1,7 +1,17 @@
-import React, { Fragment, useRef, useState } from 'react';
+import React, { Fragment, useEffect, useRef, useState } from 'react';
 import { AlertCircle, ArrowRight, Loader2, X } from 'lucide-react';
 import { useVideoInfo } from '../hooks/useVideoInfo';
-import type { SupportedPlatform } from '../types/downloader';
+import {
+  clearDownloadSession,
+  markFetchingSessionResumed,
+  markSessionDownloadTriggered,
+  readDownloadSession,
+  resolveValidOptionId,
+  updateReadySessionSelection,
+  writeFetchingSession,
+  writeReadySession,
+} from '../lib/downloadSessionStorage';
+import type { DownloadOptionId, SupportedPlatform } from '../types/downloader';
 import { LoadingState } from './LoadingState';
 import { PlatformBadge } from './PlatformBadge';
 import { VideoPreview } from './VideoPreview';
@@ -37,11 +47,47 @@ function validateClientUrl(rawInput: string): string | null {
 }
 
 export const Downloader: React.FC = () => {
-  const [urlInput, setUrlInput] = useState('');
+  const [initialSession] = useState(() => readDownloadSession());
+  const [urlInput, setUrlInput] = useState(() => initialSession?.url ?? '');
+  const [selectedOptionId, setSelectedOptionId] = useState<DownloadOptionId>(
+    () => initialSession?.selectedOptionId ?? 'best'
+  );
+  const [isRestoredReadySession, setIsRestoredReadySession] = useState(
+    () => initialSession?.phase === 'ready' && Boolean(initialSession.videoInfo)
+  );
   const [validationError, setValidationError] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const hasAttemptedAutoResumeRef = useRef(false);
 
-  const { videoInfo, isLoading, isError, error, fetchInfo, reset } = useVideoInfo();
+  const { videoInfo, isLoading, isError, error, fetchInfo, reset } = useVideoInfo({
+    initialVideoInfo:
+      initialSession?.phase === 'ready' ? initialSession.videoInfo : null,
+    onSuccess: (data, submittedUrl) => {
+      const defaultOptionId = resolveValidOptionId(undefined, data);
+      setSelectedOptionId(defaultOptionId);
+      writeReadySession({
+        url: submittedUrl,
+        videoInfo: data,
+        selectedOptionId: defaultOptionId,
+      });
+    },
+    onError: () => {
+      clearDownloadSession();
+    },
+  });
+
+  useEffect(() => {
+    if (hasAttemptedAutoResumeRef.current) return;
+    hasAttemptedAutoResumeRef.current = true;
+
+    if (initialSession?.phase === 'fetching') {
+      if (markFetchingSessionResumed(initialSession)) {
+        fetchInfo(initialSession.url);
+      } else {
+        setUrlInput('');
+      }
+    }
+  }, [initialSession, fetchInfo]);
 
   const handleInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     setUrlInput(e.target.value);
@@ -51,7 +97,10 @@ export const Downloader: React.FC = () => {
   };
 
   const handleClear = () => {
+    clearDownloadSession();
     setUrlInput('');
+    setSelectedOptionId('best');
+    setIsRestoredReadySession(false);
     setValidationError(null);
     reset();
     inputRef.current?.focus();
@@ -69,7 +118,10 @@ export const Downloader: React.FC = () => {
     try {
       const text = (await navigator.clipboard.readText()).trim();
       if (text) {
+        clearDownloadSession();
         setUrlInput(text);
+        setSelectedOptionId('best');
+        setIsRestoredReadySession(false);
         setValidationError(null);
         reset();
       }
@@ -94,8 +146,19 @@ export const Downloader: React.FC = () => {
     }
 
     setValidationError(null);
+    setIsRestoredReadySession(false);
     setUrlInput(trimmed);
+    writeFetchingSession(trimmed);
     fetchInfo(trimmed);
+  };
+
+  const handleSelectOption = (optionId: DownloadOptionId) => {
+    setSelectedOptionId(optionId);
+    updateReadySessionSelection(optionId);
+  };
+
+  const handleDownloadClick = () => {
+    markSessionDownloadTriggered();
   };
 
   const activeErrorMessage = validationError || (isError && error ? error.message : null);
@@ -200,7 +263,15 @@ export const Downloader: React.FC = () => {
 
       {isLoading && <LoadingState />}
 
-      {!isLoading && videoInfo && <VideoPreview video={videoInfo} />}
+      {!isLoading && videoInfo && (
+        <VideoPreview
+          video={videoInfo}
+          selectedOptionId={selectedOptionId}
+          onSelectOption={handleSelectOption}
+          onDownloadClick={handleDownloadClick}
+          skipInitialScroll={isRestoredReadySession}
+        />
+      )}
     </div>
   );
 };

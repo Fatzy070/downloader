@@ -7,9 +7,15 @@ interface DownloadButtonProps {
   url: string;
   title: string;
   selectedOption: DownloadOption;
+  onDownloadClick?: () => void;
 }
 
-export const DownloadButton: React.FC<DownloadButtonProps> = ({ url, title, selectedOption }) => {
+export const DownloadButton: React.FC<DownloadButtonProps> = ({
+  url,
+  title,
+  selectedOption,
+  onDownloadClick,
+}) => {
   const [downloadTriggered, setDownloadTriggered] = useState(false);
 
   useEffect(() => {
@@ -24,7 +30,10 @@ export const DownloadButton: React.FC<DownloadButtonProps> = ({ url, title, sele
     <div>
       <a
         href={downloadHref}
-        onClick={() => setDownloadTriggered(true)}
+        onClick={() => {
+          setDownloadTriggered(true);
+          onDownloadClick?.();
+        }}
         data-testid="download-button"
         className="inline-flex h-12 w-full items-center justify-center gap-2 rounded-md bg-accent px-5 text-[14px] font-medium text-accent-ink transition-opacity hover:opacity-90"
       >
