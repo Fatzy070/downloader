@@ -10,3 +10,6 @@ npm-debug.log*
 .git
 .gitignore
 README.md
+
+# Login cookies
+*cookies*.txt

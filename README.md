@@ -39,7 +39,7 @@ A clean, fast, self-hosted personal media downloader for **TikTok**, **Instagram
 
 This project uses the open-source [`yt-dlp`](https://github.com/yt-dlp/yt-dlp) CLI (with `curl-cffi` TLS impersonation in Docker) as its extraction engine, paired with **FFmpeg** when stream handling or audio extraction is required. No paid third-party extraction API or API key is required.
 
-Because social platforms frequently change their internal APIs, rate limits, and authentication requirements, platform compatibility depends on the installed version of `yt-dlp` and the public accessibility of the source post. Private accounts, login-only posts, paywalled media, and geo-restricted content are not bypassed and will return a clear error message.
+Because social platforms frequently change their internal APIs, rate limits, and authentication requirements, platform compatibility depends on the installed version of `yt-dlp` and the public accessibility of the source post. Private accounts, login-only posts, paywalled media, and geo-restricted content are not bypassed and will return a clear error message. The one opt-in exception is sensitive posts on X, which the server operator can enable with their own X login (`X_COOKIES_FILE`).
 
 ### Personal Use & Open-Source License
 
@@ -169,6 +169,7 @@ cp client/.env.example client/.env
 | `RATE_LIMIT_MAX_REQUESTS` | Maximum requests allowed per IP within `RATE_LIMIT_WINDOW_MS`. | `20` |
 | `YTDLP_PATH` | Optional explicit path to the `yt-dlp` binary. | *(auto-detected)* |
 | `FFMPEG_PATH` | Optional explicit path to the `ffmpeg` binary. | *(auto-detected)* |
+| `X_COOKIES_FILE` | Optional path to your own X `cookies.txt`, used only for posts X marks as sensitive. See the [server README](./server/README.md#sensitive-posts-on-x). | *(off)* |
 
 ### Frontend (`client/.env`)
 

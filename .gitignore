@@ -36,3 +36,6 @@ server/coverage/
 Thumbs.db
 .vscode/
 .idea/
+
+# Login cookies
+*cookies*.txt
