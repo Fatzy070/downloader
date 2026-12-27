@@ -79,6 +79,54 @@ export function resolveFfmpegBinary(): string | null {
 }
 
 /**
+ * Copies the operator's cookies file into a private temp dir for one yt-dlp run. yt-dlp rewrites
+ * its cookie jar on exit, so sharing the original would break read-only mounts and concurrent runs.
+ */
+function createTemporaryCookieJar(sourcePath: string): { path: string; cleanup: () => void } {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'downloader-cookies-'));
+  const cleanup = () => {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // best effort
+    }
+  };
+
+  try {
+    const jarPath = path.join(dir, 'cookies.txt');
+    fs.writeFileSync(jarPath, fs.readFileSync(sourcePath), { mode: 0o600 });
+    return { path: jarPath, cleanup };
+  } catch {
+    cleanup();
+    console.error('[yt-dlp] X_COOKIES_FILE could not be read');
+    throw new AppError(
+      'The server is not configured correctly for sensitive X posts.',
+      503,
+      'X_COOKIES_UNAVAILABLE'
+    );
+  }
+}
+
+/**
+ * Runs a yt-dlp task as a guest, then retries once with the operator's X cookies only when X
+ * reports the post as sensitive. Protected (private) posts fail with a different error and are
+ * never retried, so the operator's follow list is not exposed to users of this server.
+ */
+async function withSensitiveContentRetry<T>(
+  run: (cookiesFile?: string) => Promise<T>
+): Promise<T> {
+  try {
+    return await run();
+  } catch (err) {
+    const cookiesFile = process.env.X_COOKIES_FILE?.trim();
+    if (cookiesFile && err instanceof AppError && err.code === 'SENSITIVE_CONTENT') {
+      return run(cookiesFile);
+    }
+    throw err;
+  }
+}
+
+/**
  * Safely terminates a child process with SIGTERM and escalates to SIGKILL if needed.
  */
 export function terminateChildProcess(proc: ChildProcess | null | undefined): void {
@@ -144,6 +192,18 @@ function sanitizeStderrForLog(stderr: string): string {
  */
 export function mapExtractorStderrToAppError(stderr: string): AppError {
   const lower = stderr.toLowerCase();
+
+  // Must precede the generic login check: yt-dlp's message also mentions authentication/cookies
+  if (
+    lower.includes('nsfw tweet requires authentication') ||
+    lower.includes('age-restricted adult content')
+  ) {
+    return new AppError(
+      'X marks this post as sensitive and only shows it to logged-in adult accounts. This server has no working X login set up for it.',
+      403,
+      'SENSITIVE_CONTENT'
+    );
+  }
 
   if (
     lower.includes('private video') ||
@@ -352,6 +412,16 @@ export async function extractMediaInfo(
   url: string,
   timeoutMs = Number(process.env.EXTRACTION_TIMEOUT_MS) || 45000
 ): Promise<RawYtDlpInfo> {
+  return withSensitiveContentRetry((cookiesFile) =>
+    runMediaInfoExtraction(url, timeoutMs, cookiesFile)
+  );
+}
+
+async function runMediaInfoExtraction(
+  url: string,
+  timeoutMs: number,
+  cookiesFile?: string
+): Promise<RawYtDlpInfo> {
   const binary = resolveYtDlpBinary();
   const ffmpegPath = resolveFfmpegBinary();
 
@@ -370,6 +440,11 @@ export async function extractMediaInfo(
     args.push('--ffmpeg-location', ffmpegPath);
   }
 
+  const cookieJar = cookiesFile ? createTemporaryCookieJar(cookiesFile) : null;
+  if (cookieJar) {
+    args.push('--cookies', cookieJar.path);
+  }
+
   // Argument separator prevents any URL from being interpreted as an option flag
   args.push('--', url);
 
@@ -386,6 +461,10 @@ export async function extractMediaInfo(
     });
 
     activeProcesses.add(child);
+    if (cookieJar) {
+      child.once('error', cookieJar.cleanup);
+      child.once('close', cookieJar.cleanup);
+    }
 
     const timer = setTimeout(() => {
       if (settled) return;
@@ -496,6 +575,13 @@ export async function extractMediaInfo(
   });
 }
 
+export interface MediaDownloadStreamOptions {
+  timeoutMs?: number;
+  maxSizeMb?: number;
+  /** Prefer H.264/AAC progressive streams that every browser <video> can decode (used for inline preview). */
+  browserPlayable?: boolean;
+}
+
 /**
  * Starts a yt-dlp download process streaming to stdout, waiting for the first media chunk
  * before resolving so pre-stream extraction failures can be returned as proper HTTP status codes.
@@ -504,12 +590,19 @@ export async function createMediaDownloadStream(
   url: string,
   option: DownloadOptionId,
   platform: SupportedPlatform,
-  options?: {
-    timeoutMs?: number;
-    maxSizeMb?: number;
-    /** Prefer H.264/AAC progressive streams that every browser <video> can decode (used for inline preview). */
-    browserPlayable?: boolean;
-  }
+  options?: MediaDownloadStreamOptions
+): Promise<DownloadStreamHandle> {
+  return withSensitiveContentRetry((cookiesFile) =>
+    startMediaDownloadStream(url, option, platform, options, cookiesFile)
+  );
+}
+
+async function startMediaDownloadStream(
+  url: string,
+  option: DownloadOptionId,
+  platform: SupportedPlatform,
+  options?: MediaDownloadStreamOptions,
+  cookiesFile?: string
 ): Promise<DownloadStreamHandle> {
   const binary = resolveYtDlpBinary();
   const ffmpegPath = resolveFfmpegBinary();
@@ -544,6 +637,11 @@ export async function createMediaDownloadStream(
     args.push('--ffmpeg-location', ffmpegPath);
   }
 
+  const cookieJar = cookiesFile ? createTemporaryCookieJar(cookiesFile) : null;
+  if (cookieJar) {
+    args.push('--cookies', cookieJar.path);
+  }
+
   args.push('-o', '-', '--', url);
 
   return new Promise<DownloadStreamHandle>((resolve, reject) => {
@@ -559,6 +657,10 @@ export async function createMediaDownloadStream(
     });
 
     activeProcesses.add(child);
+    if (cookieJar) {
+      child.once('error', cookieJar.cleanup);
+      child.once('close', cookieJar.cleanup);
+    }
 
     const cleanup = () => {
       clearTimeout(timer);

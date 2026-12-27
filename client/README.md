@@ -39,7 +39,7 @@ A clean, fast, self-hosted personal media downloader for **TikTok**, **Instagram
 
 This project uses the open-source [`yt-dlp`](https://github.com/yt-dlp/yt-dlp) CLI as its extraction engine, paired with **FFmpeg** when stream handling or audio extraction is required. No paid third-party extraction API or API key is required.
 
-Because social platforms frequently change their internal APIs, rate limits, and authentication requirements, platform compatibility depends on the installed version of `yt-dlp` and the public accessibility of the source post. Private accounts, login-only posts, paywalled media, and geo-restricted content are not bypassed and will return a clear error message.
+Because social platforms frequently change their internal APIs, rate limits, and authentication requirements, platform compatibility depends on the installed version of `yt-dlp` and the public accessibility of the source post. Private accounts, login-only posts, paywalled media, and geo-restricted content are not bypassed and will return a clear error message. The one opt-in exception is sensitive posts on X, which the server operator can enable with their own X login (`X_COOKIES_FILE`).
 
 ### Personal Use & Open-Source License
 
@@ -62,7 +62,7 @@ Because social platforms frequently change their internal APIs, rate limits, and
 - **Zero Paid APIs:** Runs 100% locally or on your own self-hosted server/container.
 
 ### Out-of-Scope / Unverified Functionality
-- **Private or Login-Wall Bypass:** The application intentionally does not accept user session cookies or bypass private accounts, age gates, or login walls.
+- **Private or Login-Wall Bypass:** The application intentionally does not accept user session cookies or bypass private accounts, age gates, or login walls. A self-hosting operator can opt in to sensitive X posts with their own X login (`X_COOKIES_FILE` on the backend).
 - **Playlists / Bulk Account Scraping:** Single-video extraction is enforced (`--no-playlist`) to keep resource usage predictable.
 
 ---

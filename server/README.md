@@ -165,6 +165,7 @@ All supported variables are documented in [`server/.env.example`](./.env.example
 | `RATE_LIMIT_MAX_REQUESTS` | No | `20` | Maximum number of `/api/info` and `/api/download` requests per IP within `RATE_LIMIT_WINDOW_MS`. |
 | `YTDLP_PATH` | No | *(auto-detected)* | Optional explicit filesystem path to the `yt-dlp` executable. |
 | `FFMPEG_PATH` | No | *(auto-detected)* | Optional explicit filesystem path to the `ffmpeg` executable. |
+| `X_COOKIES_FILE` | No | *(off)* | Path to your own X `cookies.txt`, used only for posts X marks as sensitive. See [Sensitive Posts on X](#sensitive-posts-on-x). |
 
 Example `server/.env`:
 
@@ -179,7 +180,20 @@ RATE_LIMIT_WINDOW_MS=60000
 RATE_LIMIT_MAX_REQUESTS=20
 YTDLP_PATH=
 FFMPEG_PATH=
+X_COOKIES_FILE=
 ```
+
+### Sensitive Posts on X
+
+X shows sensitive posts only to logged-in adult accounts, so they fail with `403 SENSITIVE_CONTENT` by default. To enable them:
+
+1. Log in to X with a spare account whose birth date is set to 18 or over.
+2. Export its `x.com` cookies in Netscape `cookies.txt` format (the file must contain `auth_token` and `ct0`).
+3. Set `X_COOKIES_FILE` to the absolute path of that file and restart the server. On Render, use a Secret File (`/etc/secrets/x-cookies.txt`).
+
+The server tries every post as a guest first and uses the cookies only when X reports a sensitive post. Protected accounts are never retried with the cookies.
+
+`cookies.txt` gives full access to the X account: never commit it. With it set, anyone who can reach your server can download sensitive posts, so restrict access to the server. Automated use may also get the X account limited.
 
 ---
 
@@ -518,6 +532,8 @@ To deploy the backend as a Docker Web Service on **Render**:
   - `yt-dlp` was not found in `YTDLP_PATH`, `/usr/local/bin/yt-dlp`, `/usr/bin/yt-dlp`, `~/.local/bin/yt-dlp`, or `PATH`. Install the binary (see [Installation and Setup](#5-installation-and-setup)) or set `YTDLP_PATH` in `server/.env`.
 - **`403 CORS_NOT_ALLOWED` in Browser DevTools:**
   - Confirm that the exact browser origin (scheme + hostname + port, without a trailing path) is included in `CLIENT_ORIGIN` in `server/.env` (or in your Render environment settings) and restart/redeploy the backend.
+- **`403 SENSITIVE_CONTENT` on X Links:**
+  - X requires a login for this post. Set `X_COOKIES_FILE` (see [Sensitive Posts on X](#sensitive-posts-on-x)). If it is already set, the cookies have expired or the account has no adult birth date.
 - **`403 CONTENT_PRIVATE_OR_RESTRICTED` or `422 EXTRACTION_FAILED` on Valid Social Links:**
   - The post may be private, age-restricted, or blocked by an upstream platform login wall/rate limit on datacenter IPs.
   - If an upstream platform changed its extractor layout, update `yt-dlp` locally (`curl -L https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -o ~/.local/bin/yt-dlp`) or trigger **Clear build cache & deploy** on Render to fetch the latest `yt-dlp` release.
