@@ -40,6 +40,15 @@ export interface VideoMetadata {
   options: DownloadOption[];
 }
 
+export interface DownloadHistoryItem {
+  id: string;
+  originalUrl: string;
+  title?: string;
+  thumbnail?: string;
+  platform?: SupportedPlatform;
+  downloadedAt: number;
+}
+
 export interface ApiErrorPayload {
   error?: {
     code?: string;

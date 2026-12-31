@@ -5,6 +5,12 @@ import React from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createQueryClient } from '../lib/queryClient';
 import {
+  addDownloadHistoryItem,
+  DOWNLOAD_HISTORY_STORAGE_KEY,
+  MAX_DOWNLOAD_HISTORY_ITEMS,
+  readDownloadHistory,
+} from '../lib/downloadHistoryStorage';
+import {
   DOWNLOAD_SESSION_STORAGE_KEY,
   FETCHING_SESSION_TTL_MS,
   MAX_AUTO_FETCH_RESUMES,
@@ -575,6 +581,282 @@ describe('Personal Universal Video Downloader Frontend', () => {
       getItemSpy.mockRestore();
       setItemSpy.mockRestore();
       removeItemSpy.mockRestore();
+    });
+  });
+
+  describe('Browser-Based Download History', () => {
+    it('shows empty state initially, does not record history on metadata fetch or preview alone, and records an entry only when Download is clicked', async () => {
+      const user = userEvent.setup();
+      vi.spyOn(api, 'fetchVideoInfo').mockResolvedValue({
+        ...MOCK_VIDEO_METADATA,
+        previewUrl: 'https://cdn.example.com/expiring-preview.mp4?sig=temp123',
+      });
+
+      const firstRender = renderWithQueryClient(<Home />);
+
+      // Empty state is visible and Clear History button is hidden
+      expect(
+        screen.getByRole('heading', { level: 2, name: /Recent Downloads/i })
+      ).toBeInTheDocument();
+      expect(screen.getByTestId('history-empty-state')).toBeInTheDocument();
+      expect(screen.queryByTestId('clear-history-button')).not.toBeInTheDocument();
+
+      // Fetching metadata and playing preview must NOT create a history entry
+      await user.type(screen.getByLabelText(/Media URL/i), MOCK_VIDEO_METADATA.url);
+      await user.click(screen.getByTestId('fetch-button'));
+
+      await waitFor(() => {
+        expect(screen.getByTestId('video-preview-card')).toBeInTheDocument();
+      });
+      await user.click(screen.getByTestId('play-preview-button'));
+
+      expect(screen.getByTestId('history-empty-state')).toBeInTheDocument();
+      expect(window.localStorage.getItem(DOWNLOAD_HISTORY_STORAGE_KEY)).toBeNull();
+
+      // Prevent JSDOM anchor navigation noise while allowing normal click handler execution
+      const preventAnchorNav = (e: MouseEvent) => {
+        if ((e.target as HTMLElement | null)?.closest?.('a[data-testid="download-button"]')) {
+          e.preventDefault();
+        }
+      };
+      window.addEventListener('click', preventAnchorNav);
+
+      try {
+        await user.click(screen.getByTestId('download-button'));
+      } finally {
+        window.removeEventListener('click', preventAnchorNav);
+      }
+
+      // Entry appears immediately in UI and is saved without expiring previewUrl or /api/download stream URL
+      expect(screen.queryByTestId('history-empty-state')).not.toBeInTheDocument();
+      expect(screen.getAllByTestId('history-item')).toHaveLength(1);
+      expect(screen.getByTestId('history-item-title')).toHaveTextContent(
+        'Morning Espresso Routine'
+      );
+      expect(screen.getByTestId('history-item-platform')).toHaveTextContent('TikTok');
+      expect(screen.getByTestId('history-item-url')).toHaveTextContent(
+        MOCK_VIDEO_METADATA.url
+      );
+
+      const rawHistory = window.localStorage.getItem(DOWNLOAD_HISTORY_STORAGE_KEY) ?? '';
+      expect(rawHistory).not.toContain('expiring-preview.mp4');
+      expect(rawHistory).not.toContain('/api/download');
+      const storedItems = JSON.parse(rawHistory);
+      expect(storedItems).toHaveLength(1);
+      expect(storedItems[0]).toMatchObject({
+        originalUrl: MOCK_VIDEO_METADATA.url,
+        title: MOCK_VIDEO_METADATA.title,
+        thumbnail: MOCK_VIDEO_METADATA.thumbnail,
+        platform: 'tiktok',
+      });
+
+      // Clicking the URL input's Clear button must NOT erase download history, and history survives page refresh
+      await user.click(screen.getByTestId('clear-button'));
+      expect(screen.getAllByTestId('history-item')).toHaveLength(1);
+
+      firstRender.unmount();
+      renderWithQueryClient(<Home />);
+
+      expect(screen.getAllByTestId('history-item')).toHaveLength(1);
+      expect(screen.getByTestId('history-item-title')).toHaveTextContent(
+        'Morning Espresso Routine'
+      );
+    });
+
+    it('re-fetches fresh metadata when Download Again is clicked without automatically starting a file download', async () => {
+      const user = userEvent.setup();
+      const savedUrl = 'https://x.com/nasa/status/987654321';
+      addDownloadHistoryItem({
+        originalUrl: savedUrl,
+        title: 'Artemis Launch Highlights',
+        thumbnail: 'https://pbs.twimg.com/media/artemis.jpg',
+        platform: 'x',
+        now: Date.now() - 60_000,
+      });
+
+      const refreshedMetadata: VideoMetadata = {
+        ...MOCK_VIDEO_METADATA,
+        id: '987654321',
+        url: savedUrl,
+        title: 'Artemis Launch Highlights (Fresh Metadata)',
+        platform: 'x',
+        extractor: 'twitter',
+      };
+      const fetchSpy = vi
+        .spyOn(api, 'fetchVideoInfo')
+        .mockResolvedValue(refreshedMetadata);
+
+      renderWithQueryClient(<Home />);
+
+      expect((screen.getByLabelText(/Media URL/i) as HTMLInputElement).value).toBe('');
+      await user.click(screen.getByTestId('history-download-again-button'));
+
+      expect((screen.getByLabelText(/Media URL/i) as HTMLInputElement).value).toBe(
+        savedUrl
+      );
+      await waitFor(() => {
+        expect(fetchSpy).toHaveBeenCalledTimes(1);
+        expect(fetchSpy).toHaveBeenCalledWith(savedUrl);
+        expect(screen.getByTestId('video-preview-card')).toBeInTheDocument();
+      });
+
+      expect(
+        screen.getByText('Artemis Launch Highlights (Fresh Metadata)')
+      ).toBeInTheDocument();
+      expect(screen.queryByTestId('download-started-feedback')).not.toBeInTheDocument();
+      expect(screen.getAllByTestId('history-item')).toHaveLength(1);
+    });
+
+    it('copies original URL via Copy Link with visible feedback and handles clipboard failures gracefully', async () => {
+      const user = userEvent.setup();
+      const targetUrl = 'https://www.instagram.com/reel/Ccoffee123/';
+      addDownloadHistoryItem({
+        originalUrl: targetUrl,
+        title: 'Latte Art Pour',
+        platform: 'instagram',
+      });
+
+      const writeTextMock = vi.fn().mockResolvedValue(undefined);
+      Object.defineProperty(navigator, 'clipboard', {
+        value: { writeText: writeTextMock },
+        configurable: true,
+      });
+
+      renderWithQueryClient(<Home />);
+
+      const copyBtn = screen.getByTestId('history-copy-button');
+      await user.click(copyBtn);
+
+      expect(writeTextMock).toHaveBeenCalledWith(targetUrl);
+      expect(copyBtn).toHaveTextContent(/Copied/i);
+
+      // Simulate clipboard rejection (e.g. permission denied)
+      writeTextMock.mockRejectedValueOnce(new Error('Clipboard blocked'));
+      await user.click(copyBtn);
+
+      await waitFor(() => {
+        expect(copyBtn).toHaveTextContent(/Copy failed/i);
+      });
+    });
+
+    it('requires confirmation before Clear History deletes entries and preserves unrelated localStorage keys', async () => {
+      const user = userEvent.setup();
+      window.localStorage.setItem('fatzy-theme', 'dark');
+      window.localStorage.setItem(
+        DOWNLOAD_SESSION_STORAGE_KEY,
+        JSON.stringify({
+          version: 1,
+          phase: 'ready',
+          url: MOCK_VIDEO_METADATA.url,
+          selectedOptionId: 'nowatermark',
+          videoInfo: MOCK_VIDEO_METADATA,
+          downloadTriggeredAt: null,
+          updatedAt: Date.now(),
+          resumeCount: 0,
+        })
+      );
+      addDownloadHistoryItem({
+        originalUrl: MOCK_VIDEO_METADATA.url,
+        title: MOCK_VIDEO_METADATA.title,
+        platform: 'tiktok',
+      });
+
+      renderWithQueryClient(<Home />);
+      expect(screen.getAllByTestId('history-item')).toHaveLength(1);
+
+      // Clicking Clear History opens confirmation without deleting anything yet
+      await user.click(screen.getByTestId('clear-history-button'));
+      expect(screen.getByTestId('clear-history-confirm-group')).toBeInTheDocument();
+      expect(screen.getAllByTestId('history-item')).toHaveLength(1);
+
+      // Canceling confirmation keeps history intact
+      await user.click(screen.getByTestId('cancel-clear-history-button'));
+      expect(
+        screen.queryByTestId('clear-history-confirm-group')
+      ).not.toBeInTheDocument();
+      expect(screen.getAllByTestId('history-item')).toHaveLength(1);
+
+      // Confirming Clear History deletes fatzy-download-history and shows empty state while keeping unrelated keys
+      await user.click(screen.getByTestId('clear-history-button'));
+      await user.click(screen.getByTestId('confirm-clear-history-button'));
+
+      expect(screen.queryByTestId('history-item')).not.toBeInTheDocument();
+      expect(screen.getByTestId('history-empty-state')).toBeInTheDocument();
+      expect(window.localStorage.getItem(DOWNLOAD_HISTORY_STORAGE_KEY)).toBeNull();
+      expect(window.localStorage.getItem('fatzy-theme')).toBe('dark');
+      expect(window.localStorage.getItem(DOWNLOAD_SESSION_STORAGE_KEY)).not.toBeNull();
+    });
+
+    it('deduplicates repeated URLs by moving them to the top, enforces the 50-item limit, and handles broken thumbnails and malformed storage', () => {
+      // 1. Seed 52 unique URLs and verify strict 50-item cap ordered newest first
+      for (let i = 1; i <= 52; i++) {
+        addDownloadHistoryItem({
+          originalUrl: `https://www.tiktok.com/@creator/video/${1000 + i}`,
+          title: `Clip #${i}`,
+          platform: 'tiktok',
+          now: 1_700_000_000_000 + i * 1000,
+        });
+      }
+
+      let stored = readDownloadHistory();
+      expect(stored).toHaveLength(MAX_DOWNLOAD_HISTORY_ITEMS);
+      expect(stored[0]?.title).toBe('Clip #52');
+      expect(stored[49]?.title).toBe('Clip #3');
+
+      // 2. Re-downloading an existing URL updates its metadata/timestamp and moves it to index 0 without adding a duplicate
+      const existingId = stored[10]!.id;
+      const existingUrl = stored[10]!.originalUrl;
+      addDownloadHistoryItem({
+        originalUrl: `  ${existingUrl}  `,
+        title: 'Updated Clip Title',
+        thumbnail: 'https://cdn.example.com/broken-thumb.jpg',
+        platform: 'tiktok',
+        now: 1_700_000_999_000,
+      });
+
+      stored = readDownloadHistory();
+      expect(stored).toHaveLength(MAX_DOWNLOAD_HISTORY_ITEMS);
+      expect(stored[0]?.id).toBe(existingId);
+      expect(stored[0]?.title).toBe('Updated Clip Title');
+      expect(stored.filter((item) => item.originalUrl === existingUrl)).toHaveLength(1);
+
+      // 3. Broken thumbnail image falls back cleanly in the UI
+      const firstMount = renderWithQueryClient(<Home />);
+      const thumbImg = screen.getAllByTestId('history-item-thumbnail')[0]!;
+      fireEvent.error(thumbImg);
+      expect(
+        screen.getAllByTestId('history-thumbnail-fallback').length
+      ).toBeGreaterThan(0);
+      firstMount.unmount();
+
+      // 4. Malformed localStorage JSON or mixed invalid items never crash the UI
+      window.localStorage.setItem(DOWNLOAD_HISTORY_STORAGE_KEY, '{not-valid-json[');
+      const corruptMount = renderWithQueryClient(<Home />);
+      expect(screen.getByTestId('history-empty-state')).toBeInTheDocument();
+      expect(window.localStorage.getItem(DOWNLOAD_HISTORY_STORAGE_KEY)).toBeNull();
+      corruptMount.unmount();
+
+      window.localStorage.setItem(
+        DOWNLOAD_HISTORY_STORAGE_KEY,
+        JSON.stringify([
+          null,
+          { id: 'bad-http', originalUrl: 'http://insecure.example.com/v.mp4', downloadedAt: 123 },
+          {
+            id: 'valid-no-thumb',
+            originalUrl: 'https://www.snapchat.com/spotlight/W7_valid',
+            title: 'Valid Spotlight Without Thumbnail',
+            downloadedAt: 1_700_001_000_000,
+          },
+        ])
+      );
+
+      renderWithQueryClient(<Home />);
+      expect(screen.getAllByTestId('history-item')).toHaveLength(1);
+      expect(screen.getByTestId('history-item-title')).toHaveTextContent(
+        'Valid Spotlight Without Thumbnail'
+      );
+      expect(screen.getByTestId('history-item-platform')).toHaveTextContent('Snapchat');
+      expect(screen.getByTestId('history-thumbnail-fallback')).toBeInTheDocument();
     });
   });
 });

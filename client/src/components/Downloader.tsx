@@ -2,6 +2,12 @@ import React, { Fragment, useEffect, useRef, useState } from 'react';
 import { AlertCircle, ArrowRight, Loader2, X } from 'lucide-react';
 import { useVideoInfo } from '../hooks/useVideoInfo';
 import {
+  addDownloadHistoryItem,
+  clearDownloadHistory,
+  DOWNLOAD_HISTORY_STORAGE_KEY,
+  readDownloadHistory,
+} from '../lib/downloadHistoryStorage';
+import {
   clearDownloadSession,
   markFetchingSessionResumed,
   markSessionDownloadTriggered,
@@ -11,7 +17,12 @@ import {
   writeFetchingSession,
   writeReadySession,
 } from '../lib/downloadSessionStorage';
-import type { DownloadOptionId, SupportedPlatform } from '../types/downloader';
+import type {
+  DownloadHistoryItem,
+  DownloadOptionId,
+  SupportedPlatform,
+} from '../types/downloader';
+import { DownloadHistory } from './DownloadHistory';
 import { LoadingState } from './LoadingState';
 import { PlatformBadge } from './PlatformBadge';
 import { VideoPreview } from './VideoPreview';
@@ -49,13 +60,20 @@ function validateClientUrl(rawInput: string): string | null {
 export const Downloader: React.FC = () => {
   const [initialSession] = useState(() => readDownloadSession());
   const [urlInput, setUrlInput] = useState(() => initialSession?.url ?? '');
+  const [activeSubmittedUrl, setActiveSubmittedUrl] = useState(
+    () => initialSession?.url ?? ''
+  );
   const [selectedOptionId, setSelectedOptionId] = useState<DownloadOptionId>(
     () => initialSession?.selectedOptionId ?? 'best'
   );
   const [isRestoredReadySession, setIsRestoredReadySession] = useState(
     () => initialSession?.phase === 'ready' && Boolean(initialSession.videoInfo)
   );
+  const [historyItems, setHistoryItems] = useState<DownloadHistoryItem[]>(() =>
+    readDownloadHistory()
+  );
   const [validationError, setValidationError] = useState<string | null>(null);
+  const formRef = useRef<HTMLFormElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const hasAttemptedAutoResumeRef = useRef(false);
 
@@ -64,6 +82,7 @@ export const Downloader: React.FC = () => {
       initialSession?.phase === 'ready' ? initialSession.videoInfo : null,
     onSuccess: (data, submittedUrl) => {
       const defaultOptionId = resolveValidOptionId(undefined, data);
+      setActiveSubmittedUrl(submittedUrl);
       setSelectedOptionId(defaultOptionId);
       writeReadySession({
         url: submittedUrl,
@@ -85,9 +104,20 @@ export const Downloader: React.FC = () => {
         fetchInfo(initialSession.url);
       } else {
         setUrlInput('');
+        setActiveSubmittedUrl('');
       }
     }
   }, [initialSession, fetchInfo]);
+
+  useEffect(() => {
+    const handleStorageSync = (event: StorageEvent) => {
+      if (event.key === DOWNLOAD_HISTORY_STORAGE_KEY || event.key === null) {
+        setHistoryItems(readDownloadHistory());
+      }
+    };
+    window.addEventListener('storage', handleStorageSync);
+    return () => window.removeEventListener('storage', handleStorageSync);
+  }, []);
 
   const handleInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     setUrlInput(e.target.value);
@@ -99,6 +129,7 @@ export const Downloader: React.FC = () => {
   const handleClear = () => {
     clearDownloadSession();
     setUrlInput('');
+    setActiveSubmittedUrl('');
     setSelectedOptionId('best');
     setIsRestoredReadySession(false);
     setValidationError(null);
@@ -120,6 +151,7 @@ export const Downloader: React.FC = () => {
       if (text) {
         clearDownloadSession();
         setUrlInput(text);
+        setActiveSubmittedUrl('');
         setSelectedOptionId('best');
         setIsRestoredReadySession(false);
         setValidationError(null);
@@ -134,6 +166,15 @@ export const Downloader: React.FC = () => {
     }
   };
 
+  const startMetadataFetch = (trimmedUrl: string) => {
+    setValidationError(null);
+    setIsRestoredReadySession(false);
+    setUrlInput(trimmedUrl);
+    setActiveSubmittedUrl(trimmedUrl);
+    writeFetchingSession(trimmedUrl);
+    fetchInfo(trimmedUrl);
+  };
+
   const handleSubmit = (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     if (isLoading) return;
@@ -145,11 +186,7 @@ export const Downloader: React.FC = () => {
       return;
     }
 
-    setValidationError(null);
-    setIsRestoredReadySession(false);
-    setUrlInput(trimmed);
-    writeFetchingSession(trimmed);
-    fetchInfo(trimmed);
+    startMetadataFetch(trimmed);
   };
 
   const handleSelectOption = (optionId: DownloadOptionId) => {
@@ -159,6 +196,39 @@ export const Downloader: React.FC = () => {
 
   const handleDownloadClick = () => {
     markSessionDownloadTriggered();
+    if (!videoInfo) return;
+
+    const originalUrl = activeSubmittedUrl.trim() || videoInfo.url;
+    setHistoryItems((prev) =>
+      addDownloadHistoryItem(
+        {
+          originalUrl,
+          title: videoInfo.title,
+          thumbnail: videoInfo.thumbnail,
+          platform: videoInfo.platform,
+        },
+        prev
+      )
+    );
+  };
+
+  const handleDownloadAgain = (originalUrl: string) => {
+    if (isLoading) return;
+
+    const trimmed = originalUrl.trim();
+    const clientError = validateClientUrl(trimmed);
+    if (clientError) {
+      setValidationError(clientError);
+      return;
+    }
+
+    startMetadataFetch(trimmed);
+    formRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+  };
+
+  const handleClearHistory = () => {
+    clearDownloadHistory();
+    setHistoryItems([]);
   };
 
   const activeErrorMessage = validationError || (isError && error ? error.message : null);
@@ -166,7 +236,13 @@ export const Downloader: React.FC = () => {
 
   return (
     <div className="mt-8 w-full sm:mt-10">
-      <form onSubmit={handleSubmit} noValidate aria-label="Video downloader form">
+      <form
+        ref={formRef}
+        onSubmit={handleSubmit}
+        noValidate
+        aria-label="Video downloader form"
+        className="scroll-mt-4"
+      >
         <label htmlFor="media-url-input" className="mb-2 block text-[13px] font-medium text-muted">
           Media URL
         </label>
@@ -272,6 +348,13 @@ export const Downloader: React.FC = () => {
           skipInitialScroll={isRestoredReadySession}
         />
       )}
+
+      <DownloadHistory
+        items={historyItems}
+        isFetching={isLoading}
+        onDownloadAgain={handleDownloadAgain}
+        onClearHistory={handleClearHistory}
+      />
     </div>
   );
 };
